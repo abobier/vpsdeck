@@ -7,7 +7,7 @@ use axum::{
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -22,9 +22,17 @@ const HOST_APT_LISTS: &str = "/host/var/lib/apt/lists";
 const HOST_REBOOT_REQUIRED: &str = "/host/var/run/reboot-required";
 const HOST_UPDATES_SNAPSHOT: &str = "/host/var/log/stackydeck-updates.txt";
 
-static UPDATES_CACHE: OnceLock<Mutex<Option<(Instant, HostUpdatesResponse)>>> = OnceLock::new();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HostUpdatesFingerprint {
+    dpkg_status_mtime: Option<i64>,
+    apt_lists_mtime: Option<i64>,
+    snapshot_mtime: Option<i64>,
+}
 
-fn cache_lock() -> &'static Mutex<Option<(Instant, HostUpdatesResponse)>> {
+static UPDATES_CACHE: OnceLock<Mutex<Option<(Instant, HostUpdatesFingerprint, HostUpdatesResponse)>>> =
+    OnceLock::new();
+
+fn cache_lock() -> &'static Mutex<Option<(Instant, HostUpdatesFingerprint, HostUpdatesResponse)>> {
     UPDATES_CACHE.get_or_init(|| Mutex::new(None))
 }
 
@@ -224,6 +232,7 @@ fn dpkg_char_order(c: Option<u8>) -> i32 {
     match c {
         Some(b'~') => -1,
         None => 0,
+        Some(b) if b.is_ascii_digit() => 0,
         Some(b) if b.is_ascii_alphabetic() => b as i32,
         Some(b) => (b as i32) + 256,
     }
@@ -244,10 +253,10 @@ fn verrevcmp(a: &str, b: &str) -> Ordering {
             if ac != bc {
                 return ac.cmp(&bc);
             }
-            if i < ab.len() {
+            if i < ab.len() && !ab[i].is_ascii_digit() {
                 i += 1;
             }
-            if j < bb.len() {
+            if j < bb.len() && !bb[j].is_ascii_digit() {
                 j += 1;
             }
         }
@@ -283,9 +292,104 @@ fn verrevcmp(a: &str, b: &str) -> Ordering {
     Ordering::Equal
 }
 
-struct InstalledPkg {
-    arch: String,
-    version: String,
+#[derive(Debug, Clone, Copy, Default)]
+struct ReleasePolicy {
+    not_automatic: bool,
+    but_automatic_upgrades: bool,
+}
+
+fn parse_release_policy(path: &Path) -> ReleasePolicy {
+    let mut policy = ReleasePolicy::default();
+    let Ok(file) = File::open(path) else {
+        return policy;
+    };
+    let reader = BufReader::with_capacity(8 * 1024, file);
+    for line in reader.lines().take(128).flatten() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("MD5Sum:")
+            || trimmed.starts_with("SHA1:")
+            || trimmed.starts_with("SHA256:")
+            || trimmed.starts_with("SHA512:")
+            || trimmed.starts_with("-----BEGIN PGP SIGNATURE-----")
+        {
+            break;
+        }
+        let Some((key, val)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key_trimmed = key.trim();
+        let val_trimmed = val.trim();
+        if key_trimmed.eq_ignore_ascii_case("NotAutomatic") {
+            policy.not_automatic = val_trimmed.eq_ignore_ascii_case("yes");
+        } else if key_trimmed.eq_ignore_ascii_case("ButAutomaticUpgrades") {
+            policy.but_automatic_upgrades = val_trimmed.eq_ignore_ascii_case("yes");
+        }
+    }
+    policy
+}
+
+fn load_apt_release_policies(apt_lists_dir: &Path) -> HashMap<String, ReleasePolicy> {
+    let mut policies: HashMap<String, ReleasePolicy> = HashMap::new();
+    let Ok(entries) = fs::read_dir(apt_lists_dir) else {
+        return policies;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let prefix = if let Some(p) = fname.strip_suffix("_InRelease") {
+            p
+        } else if let Some(p) = fname.strip_suffix("_Release") {
+            p
+        } else {
+            continue;
+        };
+        let parsed = parse_release_policy(&path);
+        let slot = policies.entry(prefix.to_string()).or_default();
+        slot.not_automatic |= parsed.not_automatic;
+        slot.but_automatic_upgrades |= parsed.but_automatic_upgrades;
+    }
+    policies
+}
+
+fn release_policy_for_packages_file(
+    fname: &str,
+    policies: &HashMap<String, ReleasePolicy>,
+) -> ReleasePolicy {
+    let mut best: Option<(usize, ReleasePolicy)> = None;
+    for (prefix, policy) in policies {
+        let matches_prefix = matches!(
+            fname.strip_prefix(prefix.as_str()),
+            Some(rest) if rest == "_Packages" || rest.starts_with('_')
+        );
+        if matches_prefix && best.map_or(true, |(len, _)| prefix.len() > len) {
+            best = Some((prefix.len(), *policy));
+        }
+    }
+    if let Some((_, policy)) = best {
+        return policy;
+    }
+    let lower = fname.to_ascii_lowercase();
+    if lower.contains("-backports_")
+        || lower.contains("-proposed_")
+        || lower.contains("_experimental_")
+    {
+        ReleasePolicy {
+            not_automatic: true,
+            but_automatic_upgrades: true,
+        }
+    } else {
+        ReleasePolicy::default()
+    }
+}
+
+fn is_backport_installed_version(ver: &str) -> bool {
+    let lower = ver.to_ascii_lowercase();
+    lower.contains("~bpo") || lower.contains("backport")
 }
 
 struct CandidatePkg {
@@ -349,6 +453,33 @@ fn file_mtime_epoch(meta: &fs::Metadata) -> Option<i64> {
         .map(|d| d.as_secs() as i64)
 }
 
+fn path_mtime_epoch(path: &Path) -> Option<i64> {
+    fs::metadata(path).ok().and_then(|m| file_mtime_epoch(&m))
+}
+
+fn current_updates_fingerprint() -> HostUpdatesFingerprint {
+    let dockerized = in_docker();
+    let dpkg_path = if Path::new(HOST_DPKG_STATUS).is_file() {
+        Path::new(HOST_DPKG_STATUS)
+    } else if !dockerized {
+        Path::new("/var/lib/dpkg/status")
+    } else {
+        Path::new(HOST_DPKG_STATUS)
+    };
+    let lists_path = if Path::new(HOST_APT_LISTS).is_dir() {
+        Path::new(HOST_APT_LISTS)
+    } else if !dockerized {
+        Path::new("/var/lib/apt/lists")
+    } else {
+        Path::new(HOST_APT_LISTS)
+    };
+    HostUpdatesFingerprint {
+        dpkg_status_mtime: path_mtime_epoch(dpkg_path),
+        apt_lists_mtime: path_mtime_epoch(lists_path),
+        snapshot_mtime: path_mtime_epoch(Path::new(HOST_UPDATES_SNAPSHOT)),
+    }
+}
+
 pub fn collect_apt_updates_from_paths(
     dpkg_status_path: &Path,
     apt_lists_dir: &Path,
@@ -365,7 +496,8 @@ pub fn collect_apt_updates_from_paths(
     let mut reader = BufReader::with_capacity(32 * 1024, status_file);
     let mut line = String::new();
 
-    let mut installed: HashMap<String, InstalledPkg> = HashMap::new();
+    let mut installed: HashMap<(String, String), String> = HashMap::new();
+    let mut installed_by_name: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut cur_pkg = String::new();
     let mut cur_status = String::new();
     let mut cur_arch = String::new();
@@ -375,15 +507,17 @@ pub fn collect_apt_updates_from_paths(
                            status: &mut String,
                            arch: &mut String,
                            ver: &mut String,
-                           map: &mut HashMap<String, InstalledPkg>| {
+                           map: &mut HashMap<(String, String), String>,
+                           by_name: &mut HashMap<String, Vec<(String, String)>>| {
         if !pkg.is_empty() && !ver.is_empty() && status.as_str() == "install ok installed" {
-            map.insert(
-                std::mem::take(pkg),
-                InstalledPkg {
-                    arch: std::mem::take(arch),
-                    version: std::mem::take(ver),
-                },
-            );
+            let p = std::mem::take(pkg);
+            let a = std::mem::take(arch);
+            let v = std::mem::take(ver);
+            by_name
+                .entry(p.clone())
+                .or_default()
+                .push((a.clone(), v.clone()));
+            map.insert((p, a), v);
         } else {
             pkg.clear();
             arch.clear();
@@ -402,6 +536,7 @@ pub fn collect_apt_updates_from_paths(
                 &mut cur_arch,
                 &mut cur_ver,
                 &mut installed,
+                &mut installed_by_name,
             );
             break;
         }
@@ -413,6 +548,7 @@ pub fn collect_apt_updates_from_paths(
                 &mut cur_arch,
                 &mut cur_ver,
                 &mut installed,
+                &mut installed_by_name,
             );
             continue;
         }
@@ -427,10 +563,12 @@ pub fn collect_apt_updates_from_paths(
         }
     }
 
+    let release_policies = load_apt_release_policies(apt_lists_dir);
     let mut plain_packages_files = 0usize;
     let mut compressed_packages_files = 0usize;
     let mut newest_mtime: Option<i64> = None;
-    let mut candidates: HashMap<String, CandidatePkg> = HashMap::new();
+    let mut candidates: HashMap<(String, String), CandidatePkg> = HashMap::new();
+    let mut deferred_phased: HashSet<(String, String)> = HashSet::new();
 
     let entries = fs::read_dir(apt_lists_dir).map_err(|e| e.to_string())?;
     for entry in entries.flatten() {
@@ -458,6 +596,10 @@ pub fn collect_apt_updates_from_paths(
         }
 
         plain_packages_files += 1;
+        let policy = release_policy_for_packages_file(fname, &release_policies);
+        if policy.not_automatic && !policy.but_automatic_upgrades {
+            continue;
+        }
         let is_security = fname.to_ascii_lowercase().contains("security");
         let repo = friendly_apt_repo(fname);
 
@@ -468,43 +610,63 @@ pub fn collect_apt_updates_from_paths(
         let mut pkg = String::new();
         let mut arch = String::new();
         let mut ver = String::new();
+        let mut phased: Option<u8> = None;
 
         let flush_cand = |pkg: &mut String,
                           arch: &mut String,
                           ver: &mut String,
-                          installed: &HashMap<String, InstalledPkg>,
-                          candidates: &mut HashMap<String, CandidatePkg>| {
+                          phased: &mut Option<u8>,
+                          by_name: &HashMap<String, Vec<(String, String)>>,
+                          candidates: &mut HashMap<(String, String), CandidatePkg>,
+                          deferred_phased: &mut HashSet<(String, String)>| {
             if !pkg.is_empty() && !ver.is_empty() {
-                if let Some(inst) = installed.get(pkg.as_str()) {
-                    let arch_ok = arch.is_empty()
-                        || inst.arch.is_empty()
-                        || arch == &inst.arch
-                        || arch == "all"
-                        || inst.arch == "all";
-                    if arch_ok
-                        && compare_dpkg_versions(ver, &inst.version) == Ordering::Greater
-                    {
-                        let replace = match candidates.get(pkg.as_str()) {
-                            None => true,
-                            Some(existing) => {
-                                match compare_dpkg_versions(ver, &existing.version) {
-                                    Ordering::Greater => true,
-                                    Ordering::Equal => is_security && !existing.is_security,
-                                    Ordering::Less => false,
+                if let Some(entries) = by_name.get(pkg.as_str()) {
+                    let matched = entries
+                        .iter()
+                        .find(|(ia, _)| !arch.is_empty() && ia == arch.as_str())
+                        .or_else(|| {
+                            entries.iter().find(|(ia, _)| {
+                                arch.is_empty()
+                                    || ia.is_empty()
+                                    || arch.as_str() == "all"
+                                    || ia.as_str() == "all"
+                            })
+                        });
+                    if let Some((inst_arch, inst_ver)) = matched {
+                        if (!policy.not_automatic || is_backport_installed_version(inst_ver))
+                            && compare_dpkg_versions(ver, inst_ver) == Ordering::Greater
+                        {
+                            let key = (pkg.clone(), inst_arch.clone());
+                            if matches!(*phased, Some(pct) if pct < 100) {
+                                deferred_phased.insert(key);
+                            } else {
+                                let replace = match candidates.get(&key) {
+                                    None => true,
+                                    Some(existing) => {
+                                        match compare_dpkg_versions(ver, &existing.version) {
+                                            Ordering::Greater => true,
+                                            Ordering::Equal => is_security && !existing.is_security,
+                                            Ordering::Less => false,
+                                        }
+                                    }
+                                };
+                                if replace {
+                                    let cand_arch = if arch.is_empty() {
+                                        inst_arch.clone()
+                                    } else {
+                                        std::mem::take(arch)
+                                    };
+                                    candidates.insert(
+                                        key,
+                                        CandidatePkg {
+                                            version: std::mem::take(ver),
+                                            arch: cand_arch,
+                                            repo: repo.clone(),
+                                            is_security,
+                                        },
+                                    );
                                 }
                             }
-                        };
-                        if replace {
-                            candidates.insert(
-                                std::mem::take(pkg),
-                                CandidatePkg {
-                                    version: std::mem::take(ver),
-                                    arch: std::mem::take(arch),
-                                    repo: repo.clone(),
-                                    is_security,
-                                },
-                            );
-                            return;
                         }
                     }
                 }
@@ -512,6 +674,7 @@ pub fn collect_apt_updates_from_paths(
             pkg.clear();
             arch.clear();
             ver.clear();
+            *phased = None;
         };
 
         loop {
@@ -520,12 +683,28 @@ pub fn collect_apt_updates_from_paths(
                 break;
             };
             if n == 0 {
-                flush_cand(&mut pkg, &mut arch, &mut ver, &installed, &mut candidates);
+                flush_cand(
+                    &mut pkg,
+                    &mut arch,
+                    &mut ver,
+                    &mut phased,
+                    &installed_by_name,
+                    &mut candidates,
+                    &mut deferred_phased,
+                );
                 break;
             }
             let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
             if trimmed.is_empty() {
-                flush_cand(&mut pkg, &mut arch, &mut ver, &installed, &mut candidates);
+                flush_cand(
+                    &mut pkg,
+                    &mut arch,
+                    &mut ver,
+                    &mut phased,
+                    &installed_by_name,
+                    &mut candidates,
+                    &mut deferred_phased,
+                );
                 continue;
             }
             if let Some(v) = trimmed.strip_prefix("Package: ") {
@@ -534,9 +713,13 @@ pub fn collect_apt_updates_from_paths(
                 arch = v.trim().to_string();
             } else if let Some(v) = trimmed.strip_prefix("Version: ") {
                 ver = v.trim().to_string();
+            } else if let Some(v) = trimmed.strip_prefix("Phased-Update-Percentage: ") {
+                phased = v.trim().parse::<u8>().ok();
             }
         }
     }
+
+    deferred_phased.retain(|k| !candidates.contains_key(k));
 
     let note = if plain_packages_files == 0 && compressed_packages_files > 0 {
         Some(
@@ -545,17 +728,22 @@ pub fn collect_apt_updates_from_paths(
         )
     } else if plain_packages_files == 0 {
         Some("APT cache appears empty. Run `sudo apt update` on the host to refresh available updates.".to_string())
+    } else if !deferred_phased.is_empty() {
+        Some(format!(
+            "{} phased update(s) currently deferred by APT phasing.",
+            deferred_phased.len()
+        ))
     } else {
         None
     };
 
     let raw_updates: Vec<SystemPackageUpdate> = candidates
         .into_iter()
-        .filter_map(|(name, cand)| {
-            let inst = installed.get(&name)?;
+        .filter_map(|((name, inst_arch), cand)| {
+            let current_version = installed.get(&(name.clone(), inst_arch))?.clone();
             Some(SystemPackageUpdate {
                 name,
-                current_version: inst.version.clone(),
+                current_version,
                 available_version: cand.version,
                 architecture: if cand.arch.is_empty() {
                     None
@@ -908,10 +1096,11 @@ pub async fn get_host_updates(
     Query(query): Query<HostUpdatesQuery>,
 ) -> impl IntoResponse {
     let force = query.force.unwrap_or(false);
+    let fp = current_updates_fingerprint();
     if !force {
         if let Ok(guard) = cache_lock().lock() {
-            if let Some((ts, ref cached)) = *guard {
-                if ts.elapsed() < Duration::from_secs(CACHE_TTL_SECS) {
+            if let Some((ts, cached_fp, ref cached)) = *guard {
+                if ts.elapsed() < Duration::from_secs(CACHE_TTL_SECS) && cached_fp == fp {
                     return (
                         [(axum::http::header::CACHE_CONTROL, "no-store")],
                         Json(cached.clone()),
@@ -923,7 +1112,7 @@ pub async fn get_host_updates(
 
     let fresh = collect_host_updates(&state).await;
     if let Ok(mut guard) = cache_lock().lock() {
-        *guard = Some((Instant::now(), fresh.clone()));
+        *guard = Some((Instant::now(), fp, fresh.clone()));
     }
     (
         [(axum::http::header::CACHE_CONTROL, "no-store")],
@@ -949,6 +1138,8 @@ mod tests {
             Ordering::Less
         );
         assert_eq!(compare_dpkg_versions("0:01.00", "1.0"), Ordering::Equal);
+        assert_eq!(compare_dpkg_versions("1.0-a1", "1.0-1"), Ordering::Greater);
+        assert_eq!(compare_dpkg_versions("1.0-0", "1.0"), Ordering::Equal);
     }
 
     #[test]
@@ -1103,5 +1294,137 @@ Version: 2.0.0
         assert_eq!(zypper[0].name, "curl");
         assert_eq!(zypper[0].current_version, "8.0.1-1");
         assert_eq!(zypper[0].available_version, "8.1.0-1");
+    }
+
+    #[test]
+    fn ignores_not_automatic_backports_and_phased_updates() {
+        let dir = std::env::temp_dir().join(format!(
+            "stackydeck_apt_policy_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let lists = dir.join("lists");
+        fs::create_dir_all(&lists).unwrap();
+
+        let status = dir.join("status");
+        fs::write(
+            &status,
+            "\
+Package: curl
+Status: install ok installed
+Architecture: amd64
+Version: 7.88.1-10+deb12u8
+
+Package: git
+Status: install ok installed
+Architecture: amd64
+Version: 1:2.45.0-1~bpo12+1
+
+Package: ubuntu-pkg
+Status: install ok installed
+Architecture: amd64
+Version: 1.0-1
+
+Package: libc6
+Status: install ok installed
+Architecture: amd64
+Version: 2.36-9+deb12u8
+
+Package: libc6
+Status: install ok installed
+Architecture: i386
+Version: 2.36-9+deb12u7
+",
+        )
+        .unwrap();
+
+        fs::write(
+            lists.join("deb.debian.org_debian_dists_bookworm-backports_InRelease"),
+            "\
+Origin: Debian Backports
+NotAutomatic: yes
+ButAutomaticUpgrades: yes
+SHA256:
+ deadbeef 1 main/binary-amd64/Packages
+",
+        )
+        .unwrap();
+
+        fs::write(
+            lists.join("deb.debian.org_debian_dists_bookworm-backports_main_binary-amd64_Packages"),
+            "\
+Package: curl
+Architecture: amd64
+Version: 8.10.0-1~bpo12+1
+
+Package: git
+Architecture: amd64
+Version: 1:2.47.0-1~bpo12+1
+",
+        )
+        .unwrap();
+
+        fs::write(
+            lists.join("deb.debian.org_debian_dists_experimental_InRelease"),
+            "\
+Origin: Debian
+NotAutomatic: yes
+SHA256:
+ deadbeef 1 main/binary-amd64/Packages
+",
+        )
+        .unwrap();
+
+        fs::write(
+            lists.join("deb.debian.org_debian_dists_experimental_main_binary-amd64_Packages"),
+            "\
+Package: curl
+Architecture: amd64
+Version: 9.0.0-1
+",
+        )
+        .unwrap();
+
+        fs::write(
+            lists.join("archive.ubuntu.com_ubuntu_dists_noble-updates_main_binary-amd64_Packages"),
+            "\
+Package: ubuntu-pkg
+Architecture: amd64
+Version: 1.0-2
+Phased-Update-Percentage: 20
+
+Package: libc6
+Architecture: amd64
+Version: 2.36-9+deb12u8
+",
+        )
+        .unwrap();
+
+        fs::write(
+            lists.join("deb.debian.org_debian_dists_bookworm_main_binary-i386_Packages"),
+            "\
+Package: libc6
+Architecture: i386
+Version: 2.36-9+deb12u8
+",
+        )
+        .unwrap();
+
+        let (pkgs, total, security, _reboot, _mtime, note) =
+            collect_apt_updates_from_paths(&status, &lists, None).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(total, 2);
+        assert_eq!(security, 0);
+        assert_eq!(pkgs[0].name, "git");
+        assert_eq!(pkgs[0].available_version, "1:2.47.0-1~bpo12+1");
+        assert_eq!(pkgs[1].name, "libc6");
+        assert_eq!(pkgs[1].architecture.as_deref(), Some("i386"));
+        assert_eq!(pkgs[1].current_version, "2.36-9+deb12u7");
+        assert_eq!(pkgs[1].available_version, "2.36-9+deb12u8");
+        assert_eq!(
+            note.as_deref(),
+            Some("1 phased update(s) currently deferred by APT phasing.")
+        );
     }
 }

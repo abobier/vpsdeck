@@ -2,6 +2,16 @@
 
 All notable changes to StackyDeck are documented in this file.
 
+## [v0.7.5]
+- **Fix stale & false-positive host APT updates (`backend/src/system_updates.rs`, `frontend/src/pages/Dashboard.tsx`)**:
+  - Parses `NotAutomatic` / `ButAutomaticUpgrades` from `*_InRelease` / `*_Release` files so `experimental` is skipped and `*-backports` / `*-proposed` only apply to packages already installed from backports (`~bpo` / `backport`).
+  - Respects Ubuntu `Phased-Update-Percentage` (< 100) so deferred phased updates are not counted as pending installable updates and are surfaced in the status note instead.
+  - Fixes `dpkg_char_order` / `verrevcmp` to treat ASCII digits as `0` and guard digit index increments per Debian `dpkg/lib/dpkg/version.c`.
+  - Keys installed packages and candidates by `(package_name, arch)` for proper multi-arch accuracy.
+  - Auto-invalidates the 5-minute cache immediately whenever the `mtime` of `dpkg/status`, `apt/lists`, or `stackydeck-updates.txt` changes, and refreshes host updates when opening the **Updates** tab.
+  - Adds Rust unit test `ignores_not_automatic_backports_and_phased_updates` and extends `dpkg` comparison edge-case assertions.
+- **Move Containers menu out of Administration (`frontend/src/App.tsx`)**: places **Containers** directly below **Apps** in the primary navigation section while preserving the existing `isAdmin` visibility gate / RBAC.
+
 ## [v0.7.4]
 - **Clearer pre-release update pill in sidebar & mobile header**: distinguishes available pre-release updates from stable releases in the bottom-left desktop sidebar and mobile top bar version pills using amber styling, a non-truncating `PRE` / `PRÉ` badge (`shrink-0`, truncating only the version text), and a `(Pre-release)` tooltip suffix.
 - **Unified pre-release detection**: computes `latestIsPrerelease` (falling back to `isPrereleaseVersion(latest_version)`) and reuses it consistently across the update pill, top update banner badge, and manual update command.

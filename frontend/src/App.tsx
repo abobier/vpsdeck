@@ -497,11 +497,13 @@ export default function App() {
   const primaryNavItems: { id: Page; label: string; icon: React.ReactNode }[] = [
     { id: 'dashboard', label: t('shell.nav.dashboard'), icon: <LayoutDashboard className="h-4 w-4" /> },
     { id: 'apps', label: t('shell.nav.apps'), icon: <AppWindow className="h-4 w-4" /> },
+    ...(isAdmin
+      ? [{ id: 'containers' as Page, label: t('shell.nav.containers'), icon: <Box className="h-4 w-4" /> }]
+      : []),
   ];
   const adminNavItems: { id: Page; label: string; icon: React.ReactNode }[] = isAdmin
     ? [
         { id: 'stacks', label: t('shell.nav.stacks'), icon: <Layers className="h-4 w-4" /> },
-        { id: 'containers', label: t('shell.nav.containers'), icon: <Box className="h-4 w-4" /> },
         { id: 'proxy', label: t('shell.nav.proxy'), icon: <Globe className="h-4 w-4" /> },
       ]
     : [];

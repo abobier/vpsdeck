@@ -364,7 +364,10 @@ export default function Dashboard() {
           role="tab"
           aria-selected={activeTab === 'updates'}
           title={t('dashboard.tabs.tooltip.updates')}
-          onClick={() => setActiveTab('updates')}
+          onClick={() => {
+            setActiveTab('updates');
+            loadHostUpdates(false);
+          }}
           className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-2 text-xs font-medium transition ${
             activeTab === 'updates'
               ? 'border-sky-400 text-sky-300'
